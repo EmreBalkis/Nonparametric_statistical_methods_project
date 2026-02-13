@@ -1,0 +1,391 @@
+---
+title: "İST377 Parametrik Olmayan İstatistiksel Yöntemler Projesi"
+author: "Emre Balkış - 2230329068"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    df_print: paged
+  word_document:
+    toc: true
+    reference_docx: default
+always_allow_html: true
+---
+
+```{r setup, include=FALSE}
+# Raporun ana kısmında kodları gizliyoruz, sadece çıktıları gösteriyoruz.
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width=6, fig.height=4, fig.align = "center")
+
+# Gerekli Kütüphaneler
+library(tidyverse)
+library(rstatix)
+library(BSDA)      # İşaret testi için
+library(trend)     # Mann-Kendall testi için
+library(Kendall)
+library(knitr)
+library(kableExtra)
+library(ggpubr)    # Grafikler için
+library(patchwork) # Grafikleri birleştirmek için
+```
+
+# Giriş
+
+Bu çalışmanın amacı, parametrik olmayan istatistiksel yöntemleri kullanarak bağımsız ve bağımlı gruplar üzerinde konum testleri gerçekleştirmektir. Çalışmada bağımsız gruplar için **Ames Housing** veri seti, bağımlı gruplar için **ChickWeight** veri seti ve eğilim analizi için yine **ChickWeight** veri seti kullanılmıştır.
+
+# 1. Bağımsız Gruplar Veri Kümesi ve Tanımlayıcı İstatistikler
+
+Bağımsız gruplar analizi için Ames Housing veri seti kullanılmıştır. Analiz için **"Edwards", "NAmes" ve "CollgCr"** mahalleleri seçilmiş ve bu mahallelerdeki konut satış fiyatları (`SalePrice`) incelenmiştir.
+
+```{r veri-hazirlama-bagimsiz}
+ames_full <- read_csv("C:/Users/emreb/OneDrive/NonPar odev/AmesHousing.csv")
+
+# 3 Mahalle Seçimi
+target_neighborhoods <- c("Edwards", "NAmes", "CollgCr")
+df_indep <- ames_full %>%
+  filter(Neighborhood %in% target_neighborhoods) %>%
+  select(Neighborhood, SalePrice) %>%
+  mutate(Neighborhood = as.factor(Neighborhood))
+
+# Özet İstatistikler
+desc_stats_indep <- df_indep %>%
+  group_by(Neighborhood) %>%
+  get_summary_stats(SalePrice, type = "common")
+
+kable(desc_stats_indep, caption = "Tablo 1: Bağımsız Gruplar İçin Özet İstatistikler", digits = 2)
+```
+
+**Yorum:** CollgCr mahallesi en yüksek ortalama ve medyan fiyata sahipken, Edwards mahallesi en düşük fiyat düzeyinde yer almaktadır. Değişkenlik açısından CollgCr en geniş fiyat aralığını sunarken, NAmes mahallesi daha düşük standart sapma ile en homojen yapıyı sergilemektedir. Tüm gruplarda ortalamanın medyandan büyük olması dağılımların sağa çarpık olduğunu gösterirken, gözlenen bu farklılıklar verilerin normal dağılımdan sapabileceğine ve analizde parametrik olmayan yöntemlerin tercih edilmesi gerektiğine işaret etmektedir.
+
+## Normallik Kontrolü
+
+Parametrik testlerin (ANOVA vb.) uygulanabilmesi için verilerin normal dağılması gerekmektedir. Aşağıda her bir grup için Histogram, Q-Q grafikleri ve Shapiro-Wilk testi sonuçları verilmiştir.
+
+```{r normallik-bagimsiz, fig.height=6, fig.width=8}
+# Grafikler
+p1 <- gghistogram(df_indep, x = "SalePrice", fill = "Neighborhood", add = "mean", rug = TRUE, bins = 30) +
+  facet_wrap(~Neighborhood, scales = "free") +
+  theme_minimal() + labs(title = "Histogram")
+
+p2 <- ggqqplot(df_indep, x = "SalePrice", color = "Neighborhood") +
+  facet_wrap(~Neighborhood, scales = "free") +
+  theme_minimal() + labs(title = "Q-Q Plot")
+
+p1 / p2 # Grafikleri alt alta bas
+```
+
+```{r shapiro-bagimsiz, echo=FALSE}
+# Kolmogorov-Smirnov Testi (Lilliefors yaklaşımı ile)
+normality_ks <- df_indep %>%
+  group_by(Neighborhood) %>%
+  summarise(
+    # Her grup için o grubun ortalaması ve standart sapmasına göre normal dağılımı test ediyoruz
+    statistic = ks.test(SalePrice, "pnorm", mean(SalePrice), sd(SalePrice))$statistic,
+    p = ks.test(SalePrice, "pnorm", mean(SalePrice), sd(SalePrice))$p.value
+  ) %>%
+  # P değerini formatlayarak bilimsel gösterime sokuyoruz
+  mutate(p_gosterim = format(p, scientific = TRUE, digits = 3)) %>%
+  select(Neighborhood, statistic, p_gosterim)
+
+# Tabloyu oluşturma
+kable(normality_ks, 
+      digits = 4, # Test istatistiği (D) için 4 hane
+      col.names = c("Mahalle", "Test İstatistiği (D)", "P-Değeri"),
+      caption = "Tablo 2: Bağımsız Gruplar Kolmogorov-Smirnov Test Sonuçları (n > 50)",
+      format = "markdown")
+```
+
+**Yorum:** Kolmogorov-Smirnov testi sonuçlarına göre, her üç mahalle için de p-değeri < 0.05 bulunmuştur. Histogramlarda dağılımın sağa çarpık olduğu ve Q-Q grafiklerinde verilerin doğrudan sapmalar gösterdiği görülmektedir. Bu nedenle normallik varsayımı sağlanmamaktadır ve analizlerde parametrik olmayan testler kullanılacaktır.
+
+# 2. Bağımlı Gruplar Veri Kümesi ve Tanımlayıcı İstatistikler
+
+Bağımlı gruplar analizi için R kütüphanesindeki `ChickWeight` verisi kullanılmıştır. Aynı civcivlerin **0. gün (Başlangıç), 10. gün ve 21. gün (Bitiş)** ağırlıkları karşılaştırılacaktır.
+
+```{r veri-hazirlama-bagimli}
+# Veri Hazırlığı
+data("ChickWeight")
+target_times <- c(0, 10, 21)
+
+# Adım 1: Sadece hedef zamanları al
+df_temp <- ChickWeight %>%
+  filter(Time %in% target_times)
+
+# Adım 2: Hangi civcivlerin tam 3 kaydı var? (Complete Cases)
+valid_chicks <- df_temp %>%
+  group_by(Chick) %>%
+  summarise(n = n()) %>%
+  filter(n == 3) %>%  # Tam olarak 3 zaman noktasında da verisi olanlar
+  pull(Chick)
+
+# Adım 3: Sadece bu "tam" civcivleri ana veride filtrele
+df_dep <- df_temp %>%
+  filter(Chick %in% valid_chicks) %>%
+  mutate(
+    Time = as.factor(Time),
+    Chick = as.factor(Chick), # Faktör seviyelerini temizle
+    Weight = weight
+  )
+
+# Kontrol: Her zaman noktasında eşit sayıda gözlem olmalı
+# table(df_dep$Time) komutu ile konsoldan kontrol edilebilir.
+
+# Özet İstatistikler
+desc_stats_dep <- df_dep %>%
+  group_by(Time) %>%
+  get_summary_stats(Weight, type = "common")
+
+kable(desc_stats_dep, caption = "Tablo 3: Bağımlı Gruplar (Zaman) İçin Özet İstatistikler")
+```
+
+**Yorum:** Zaman ilerledikçe (0. günden 21. güne) civcivlerin ağırlıklarında belirgin ve sürekli bir artış eğilimi gözlemlenmektedir. Başlangıçta (0. gün) oldukça homojen (düşük standart sapma, sd=1.13) olan grup yapısı, 21. güne gelindiğinde standart sapmanın 71.51'e yükselmesiyle ciddi bir değişkenlik kazanmış; yani zamanla bireysel büyüme hızları farklılaşmıştır.
+
+## Normallik Kontrolü
+
+```{r normallik-bagimli, fig.height=5}
+# Kutu Grafiği (Boxplot)
+ggboxplot(df_dep, x = "Time", y = "Weight", fill = "Time", palette = "jco", add = "jitter") +
+  labs(title = "Zamana Göre Ağırlık Dağılımı", y = "Ağırlık", x = "Gün")
+
+# Shapiro Testi
+normality_dep <- df_dep %>%
+  group_by(Time) %>%
+  shapiro_test(Weight) %>%
+  select(Time, statistic, p) # Sadece gerekli sütunları seç
+
+kable(normality_dep, 
+      digits = 4, # Sayı karmaşasını önlemek için basamak sınırlama
+      col.names = c("Zaman (Gün)", "Test İstatistiği (W)", "P-Değeri"),
+      caption = "Tablo 4: Bağımlı Gruplar Shapiro-Wilk Test Sonuçları")
+```
+
+**Yorum:**  Shapiro-Wilk testi sonuçları incelendiğinde; 10. gün ($p=0.4650$) ve 21. gün ($p=0.8691$) verilerinin normal dağılım gösterdiği ($p>0.05$), ancak 0. gün (başlangıç) ölçümlerinin normal dağılıma uymadığı ($p=0.0008 < 0.05$) görülmektedir. ANOVA'nın uygulanabilmesi için tüm gruplarda normallik varsayımının sağlanması gerekmektedir. Veri setinde bu varsayım 0. gün grubu tarafından ihlal edildiği için, analizlerde parametrik olmayan bir yöntem olan Friedman Testi tercih edilecektir.
+
+# 3. Tek Örneklem Konum Testleri
+
+Bu bölümde "NAmes" mahallesi seçilmiştir. Literatür veya geçmiş verilerden yola çıkarak bu mahalledeki medyan ev fiyatının **140.000\$** olup olmadığı test edilecektir.
+
+**Hipotezler:** 
+$H_0: M = 140.000$ 
+$H_1: M \neq 140.000$
+
+```{r tek-orneklem}
+# NAmes verisi
+names_data <- df_indep %>% filter(Neighborhood == "NAmes") %>% pull(SalePrice)
+hypothetical_median <- 140000
+
+# 1. İşaret Testi
+sign_res <- SIGN.test(names_data, md = hypothetical_median)
+
+# 2. Wilcoxon İşaretli Sıra Testi
+wilcox_one_res <- wilcox.test(names_data, mu = hypothetical_median)
+
+res_table_one <- data.frame(
+  Test = c("İşaret Testi", "Wilcoxon İşaretli Sıra"),
+  Statistic = c(sign_res$statistic, wilcox_one_res$statistic),
+  P_Value = c(sign_res$p.value, wilcox_one_res$p.value)
+)
+
+kable(res_table_one, caption = "Tablo 5: Tek Örneklem Test Sonuçları (NAmes)", digits = 4)
+```
+
+**Yorum:** Her iki test sonucunda da p-değeri 0.05'ten büyük bulunmuştur (p \> 0.05). Bu nedenle $H_0$ reddedilemez. NAmes mahallesindeki medyan konut fiyatının istatistiksel olarak 140.000\$ olduğu söylenebilir.
+
+# 4. Bağımsız İki Örneklem Testi (Mann-Whitney U)
+
+Bu adımda **"CollgCr"** ve **"Edwards"** mahalleleri arasındaki fiyat farkı incelenecektir.
+
+**Hipotezler:**
+$H_0: M_{CollgCr} = M_{Edwards}$ (İki mahallenin medyan fiyatları eşittir)
+$H_1: M_{CollgCr} \neq M_{Edwards}$
+
+```{r mann-whitney}
+# Veri filtreleme
+df_mw <- df_indep %>% filter(Neighborhood %in% c("CollgCr", "Edwards"))
+
+# Test
+mw_res <- wilcox.test(SalePrice ~ Neighborhood, data = df_mw)
+
+cat("Mann-Whitney U Test İstatistiği (W):", mw_res$statistic, "\n")
+cat("P-Değeri:", mw_res$p.value, "\n")
+```
+
+**Yorum:** Mann-Whitney U testi sonucunda elde edilen P-değeri (**`r format(mw_res$p.value, scientific = TRUE, digits = 3)`**), anlamlılık düzeyi olan 0.05'ten çok küçüktür. Bu nedenle $H_0$ reddedilir. "CollgCr" ve "Edwards" mahallelerindeki konut fiyatları arasında istatistiksel olarak anlamlı bir fark vardır.
+
+# 5. Bağımlı İki Örneklem Testi (Wilcoxon İşaretli Sıra)
+
+Civcivlerin **0. gün** ve **10. gün** ağırlıkları arasında fark olup olmadığı incelenecektir.
+
+**Hipotezler:** 
+$H_0: M_{Gun0} = M_{Gun10}$ 
+$H_1: M_{Gun0} \neq M_{Gun10}$
+
+```{r bagimli-wilcoxon}
+# --- BU KODU MEVCUT "bagimli-wilcoxon" BLOĞU İLE DEĞİŞTİRİN ---
+
+# 1. Verileri Ayıklama
+# Pivot_wider kullanmak yerine doğrudan filtreleyip sıralıyoruz (Daha güvenli)
+data_time0 <- df_dep %>% 
+  filter(Time == 0) %>% 
+  arrange(Chick) %>% # Sıralama eşleştirme için kritik
+  pull(Weight)
+
+data_time10 <- df_dep %>% 
+  filter(Time == 10) %>% 
+  arrange(Chick) %>% 
+  pull(Weight)
+
+# 2. Testi Uygulama
+# İki vektörün uzunluğu eşit olmalı
+if(length(data_time0) == length(data_time10)){
+  paired_res <- wilcox.test(data_time0, data_time10, paired = TRUE)
+
+  cat("Gözlem Sayısı (n):", length(data_time0), "\n")
+  cat("Wilcoxon İşaretli Sıra Test İstatistiği (V):", paired_res$statistic, "\n")
+  cat("P-Değeri:", paired_res$p.value, "\n")
+} else {
+  cat("Hata: Grup büyüklükleri eşit değil, veri hazırlığını kontrol edin.")
+}
+```
+
+**Yorum:** P-değeri \< 0.05 olduğu için $H_0$ reddedilir. Civcivlerin 10. gün ağırlıkları ile doğum ağırlıkları arasında anlamlı bir fark vardır (Beklendiği üzere büyüme gerçekleşmiştir).
+
+# 6. K-Örneklem Konum Testi (Kruskal-Wallis)
+
+Seçilen 3 mahalle (**Edwards, NAmes, CollgCr**) arasında fiyat farkı olup olmadığı test edilecektir.
+
+**Hipotezler:** 
+$H_0:$ Tüm mahallelerin medyan fiyatları eşittir. 
+$H_1:$ En az bir mahallenin medyanı diğerlerinden farklıdır.
+
+```{r kruskal-wallis}
+# Test
+kw_res <- kruskal.test(SalePrice ~ Neighborhood, data = df_indep)
+
+cat("Kruskal-Wallis Chi-Squared:", kw_res$statistic, "\n")
+cat("P-Değeri:", kw_res$p.value, "\n")
+
+# Post-Hoc (Dunn Testi)
+if(kw_res$p.value < 0.05){
+  dunn_res <- df_indep %>% 
+    dunn_test(SalePrice ~ Neighborhood, p.adjust.method = "bonferroni") %>%
+    # P değerini bilimsel formatla düzelt ve istatistiği yuvarla
+    mutate(
+      p_adj_fmt = format(p.adj, scientific = TRUE, digits = 3),
+      stat_fmt = round(statistic, 2)
+    ) %>%
+    # Sadece okuyucunun ihtiyacı olan sütunları seç
+    select(group1, group2, stat_fmt, p_adj_fmt, p.adj.signif)
+
+  kable(dunn_res, 
+        col.names = c("Grup 1", "Grup 2", "Z İstatistiği", "Düzeltilmiş P", "Anlamlılık"),
+        align = "lcccc", # Sütun hizalama (Sol, Orta, Orta...)
+        caption = "Tablo 6: Dunn Testi Sonuçları (İkili Karşılaştırmalar)")
+}
+```
+
+**Yorum:** Kruskal-Wallis testi sonucunda p \< 0.05 bulunmuş ve $H_0$ reddedilmiştir. Mahalleler arasında fark vardır. Yapılan Post-Hoc (Dunn) testi sonucunda Tablo 6'da görüldüğü üzere, tüm mahalle çiftleri (CollgCr-Edwards, CollgCr-NAmes, Edwards-NAmes) arasında anlamlı bir fark ($p_{adj} < 0.05$) bulunmuştur.
+
+# 7. K-Bağımlı Örneklem Konum Testi (Friedman Testi)
+
+Civcivlerin ağırlıklarının 0, 10 ve 21. günlerde değişip değişmediği test edilecektir.
+
+**Hipotezler:** 
+$H_0:$ Zamanlar arasında medyan ağırlık farkı yoktur. 
+$H_1:$ En az bir zaman noktasında ağırlık farklıdır.
+
+```{r friedman}
+# Friedman Testi İçin Veri Kontrolü ve Hazırlığı
+# Kural: Her civcivin (Chick) her zaman noktasında (Time) verisi olmalı.
+
+# 1. Adım: Her civcivin kaç tane ölçümü var? (3 olmalı)
+chick_counts <- df_dep %>%
+  group_by(Chick) %>%
+  summarise(count = n())
+
+# 2. Adım: Sadece 3 ölçümü de tam olan civcivleri seç
+valid_chicks_list <- chick_counts %>%
+  filter(count == 3) %>%
+  pull(Chick)
+
+# 3. Adım: Veriyi filtrele ve faktör seviyelerini temizle (droplevels çok önemli)
+df_friedman_clean <- df_dep %>%
+  filter(Chick %in% valid_chicks_list) %>%
+  droplevels() # Boşta kalan civciv ID'lerini siler
+
+# 4. Adım: Testi Uygula
+friedman_res <- friedman.test(Weight ~ Time | Chick, data = df_friedman_clean)
+
+cat("Friedman Chi-Squared:", friedman_res$statistic, "\n")
+cat("P-Değeri:", friedman_res$p.value, "\n")
+
+# 5. Adım: Post-Hoc (Wilcoxon Paired with Bonferroni)
+if(friedman_res$p.value < 0.05){
+  posthoc_friedman <- df_friedman_clean %>%
+    pairwise_wilcox_test(Weight ~ Time, paired = TRUE, p.adjust.method = "bonferroni") %>%
+    # Formatlama İşlemleri
+    mutate(
+      p_adj_fmt = format(p.adj, scientific = TRUE, digits = 3), # P değerini bilimsel yap
+      stat_fmt = round(statistic, 2) # Test istatistiğini yuvarla
+    ) %>%
+    # Sadece gerekli sütunları seç
+    select(group1, group2, stat_fmt, p_adj_fmt, p.adj.signif)
+
+  kable(posthoc_friedman, 
+        col.names = c("Zaman 1", "Zaman 2", "Test İstatistiği", "Düzeltilmiş P", "Anlamlılık"),
+        align = "ccccc", # Ortala
+        caption = "Tablo 7: Friedman Sonrası İkili Karşılaştırmalar")
+}
+```
+
+**Yorum:** Friedman testi sonucunda p \< 0.05 bulunmuş, zamanın ağırlık üzerinde etkisi olduğu kanıtlanmıştır. Tablo 7'deki ikili karşılaştırmalar, her zaman aralığında (0-10, 0-21, 10-21) anlamlı bir büyüme farkı olduğunu göstermektedir.
+
+# 8. Eğilim Testi (Mann-Kendall)
+
+Eğilim analizi için R içerisinde bulunan ChickWeight veri seti kullanılmıştır. Analizin sağlıklı yapılabilmesi için, çoklu ölçümler zamana göre gruplandırılmış ve her zaman noktası için popülasyonun ortalama ağırlığı hesaplanmıştır. Elde edilen bu zaman serisi üzerinden, ağırlıkların zaman içinde monoton bir artış veya azalış gösterip göstermediği incelenecektir.
+
+**Hipotezler:** 
+$H_0:$ Civciv ağırlıklarında zaman içinde monoton bir eğilim yoktur. 
+$H_1:$ Civciv ağırlıklarında zaman içinde monoton bir eğilim vardır.
+
+```{r trend-test, fig.height=4, fig.width=6}
+# 1. Veriyi Hazırlama: Her günün ortalamasını alarak zaman serisi oluşturma
+df_trend <- ChickWeight %>%
+  group_by(Time) %>%
+  summarise(Mean_Weight = mean(weight))
+
+# 2. Mann-Kendall Trend Testi Uygulama
+mk_result <- MannKendall(df_trend$Mean_Weight)
+
+# 3. Sonuçları Gösterme
+print(mk_result)
+
+# P Değerini ve Tau katsayısını çekme
+tau_value <- mk_result$tau[1]
+p_val_mk <- mk_result$sl[1]
+
+cat("\nMann-Kendall Test Sonuçları:\n")
+cat("Tau (Korelasyon):", round(tau_value, 4), "\n")
+cat("P-Değeri:", format(p_val_mk, scientific = TRUE, digits = 3), "\n")
+```
+
+**Yorum:** Yapılan Mann-Kendall testi sonucunda hesaplanan **tau** değeri **`r round(mk_result$tau[1], 2)`** bulunmuştur. Bu değerin 1’e çok yakın (veya tam 1) olması, seride mükemmel bir pozitif ilişki olduğunu gösterir. Elde edilen **p-değeri** (**`r format(mk_result$sl[1], scientific = TRUE, digits = 3)`**), anlamlılık düzeyi olan 0.05’ten küçüktür ($p < 0.05$). Bu nedenle $H_0$ hipotezi reddedilir. %95 güven düzeyinde, civcivlerin ağırlıklarında zaman ilerledikçe istatistiksel olarak anlamlı ve monoton artan bir eğilim (pozitif trend) olduğu sonucuna varılır.
+
+# Kaynaklar
+
+1.   Kaggle. (2023). *Ames Housing Dataset*. Erişim Adresi:
+[https://www.kaggle.com/datasets/shashanknecrothapa/ames-housing-dataset](https://www.kaggle.com/datasets/shashanknecrothapa/ames-housing-dataset).
+2.  **R Core Team.** (t.y.). *ChickWeight: Weight versus age of chicks on different diets.* R datasets package.
+    * Dokümantasyon ve Veri Kaynağı: https://www.rdocumentation.org/packages/datasets/versions/3.6.2/topics/ChickWeight (Erişim Tarihi: `r Sys.Date()`)
+
+\newpage
+
+# EKLER: R Kodları
+
+Aşağıda bu rapordaki analizlerin yapıldığı R kodları verilmiştir.
+
+```{r get-labels, echo=FALSE}
+labs = knitr::all_labels()
+labs = labs[!labs %in% c("setup", "get-labels")]
+```
+
+```{r ref.label=labs, echo=TRUE, eval=FALSE}
+```
